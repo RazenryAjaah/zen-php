@@ -1,0 +1,14 @@
+.git
+.gitignore
+node_modules
+vendor
+tests
+storage/logs/*
+storage/framework/cache/*
+storage/framework/queue/*
+database/*.sqlite
+hot
+.env
+phpunit.xml
+README.md
+AGENTS.md

@@ -1,0 +1,78 @@
+{
+    "name": "razenryajaah/zen-php",
+    "description": "Ultra-lightweight, beginner-friendly, AI-agent-native PHP 8+ fullstack & REST API backend framework with Zen Pulse reactive components, IoC auto-wiring, plugins, production compiler, and Docker.",
+    "type": "project",
+    "license": "MIT",
+    "homepage": "https://github.com/RazenryAjaah/zen-php",
+    "keywords": [
+        "framework",
+        "php",
+        "rest-api",
+        "backend",
+        "mvc",
+        "zen-pulse",
+        "openapi",
+        "jwt",
+        "lightweight",
+        "microservices"
+    ],
+    "authors": [
+        {
+            "name": "Razenry",
+            "email": "razenry.code@gmail.com"
+        }
+    ],
+    "require": {
+        "php": "^8.1",
+        "erusev/parsedown": "^1.8"
+    },
+    "require-dev": {
+        "pestphp/pest": "^2.0"
+    },
+    "autoload": {
+        "files": [
+            "app/helpers/helpers.php"
+        ],
+        "psr-4": {
+            "App\\Controllers\\": "app/controllers/",
+            "App\\Core\\": "app/core/",
+            "App\\Middleware\\": "app/middleware/",
+            "App\\Models\\": "app/models/",
+            "App\\Pulse\\": "app/pulse/",
+            "App\\Repositories\\": "app/repositories/",
+            "App\\Requests\\": "app/requests/",
+            "App\\Services\\": "app/services/",
+            "App\\Resources\\": "app/resources/",
+            "App\\Helpers\\": "app/helpers/",
+            "App\\": "app/",
+            "Database\\Seeders\\": "database/seeders/",
+            "Database\\": "database/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "preferred-install": "dist",
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true,
+    "scripts": {
+        "post-root-package-install": [
+            "@php -r \"file_exists('.env') || copy('.env.example', '.env');\""
+        ],
+        "post-create-project-cmd": [
+            "@php zen key:generate"
+        ],
+        "serve": "php zen serve",
+        "dev": "php zen dev",
+        "test": "vendor/bin/pest"
+    }
+}

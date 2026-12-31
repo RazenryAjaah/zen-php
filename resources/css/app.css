@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@source "../../app/views/**/*.php";
+@source "../../app/pulse/**/*.php";
+@source "../../resources/js/**/*.{js,jsx,ts,tsx}";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "Fira Code", ui-monospace, SFMono-Regular, monospace;
+}
+
+#zen-progress {
+  position: fixed; top: 0; left: 0; height: 2.5px; width: 0;
+  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  z-index: 9999; transition: width 0.2s ease, opacity 0.2s ease; opacity: 0; pointer-events: none;
+}
+[zen-loading] { display: none; }

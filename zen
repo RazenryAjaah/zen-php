@@ -1,0 +1,1139 @@
+#!/usr/bin/env php
+<?php
+
+require_once __DIR__ . '/vendor/autoload.php';
+require_once __DIR__ . '/app/init.php';
+
+use App\Core\AiContextGenerator;
+use App\Core\Cache;
+use App\Core\Compiler;
+use App\Core\Config;
+use App\Core\ModuleLoader;
+use App\Core\PluginManager;
+use App\Core\Route;
+use App\Core\Scheduler;
+use App\Core\UiSwitcher;
+use Database\MigrationRunner;
+
+// Terminal Colors & Styling Helper
+class CliColor
+{
+    public static function green(string $str): string { return "\033[32m{$str}\033[0m"; }
+    public static function brightGreen(string $str): string { return "\033[92m{$str}\033[0m"; }
+    public static function yellow(string $str): string { return "\033[33m{$str}\033[0m"; }
+    public static function cyan(string $str): string { return "\033[36m{$str}\033[0m"; }
+    public static function brightCyan(string $str): string { return "\033[96m{$str}\033[0m"; }
+    public static function red(string $str): string { return "\033[31m{$str}\033[0m"; }
+    public static function magenta(string $str): string { return "\033[35m{$str}\033[0m"; }
+    public static function dim(string $str): string { return "\033[2m{$str}\033[0m"; }
+    public static function bold(string $str): string { return "\033[1m{$str}\033[0m"; }
+
+    public static function banner(string $title, string $subtitle = ''): string
+    {
+        $width = 64;
+        $border = str_repeat('─', $width - 2);
+        $out = "\n" . self::cyan("┌{$border}┐") . "\n";
+        $out .= self::cyan("│ ") . self::bold(self::brightCyan(str_pad($title, $width - 4))) . self::cyan(" │") . "\n";
+        if ($subtitle !== '') {
+            $out .= self::cyan("│ ") . self::dim(str_pad($subtitle, $width - 4)) . self::cyan(" │") . "\n";
+        }
+        $out .= self::cyan("└{$border}┘") . "\n";
+        return $out;
+    }
+}
+
+/**
+ * Helper to update or append a key=value in .env safely.
+ */
+function zenUpdateEnv(string $key, string $value): void
+{
+    $envPath = __DIR__ . '/.env';
+    if (!file_exists($envPath) && file_exists(__DIR__ . '/.env.example')) {
+        copy(__DIR__ . '/.env.example', $envPath);
+    }
+    if (!file_exists($envPath)) {
+        file_put_contents($envPath, "{$key}={$value}\n");
+        return;
+    }
+
+    $content = (string) file_get_contents($envPath);
+    if (preg_match("/^{$key}=.*/m", $content)) {
+        $content = (string) preg_replace("/^{$key}=.*$/m", "{$key}={$value}", $content);
+    } else {
+        $content = rtrim($content) . "\n{$key}={$value}\n";
+    }
+    file_put_contents($envPath, $content);
+    putenv("{$key}={$value}");
+    $_ENV[$key] = $value;
+    $_SERVER[$key] = $value;
+}
+
+/**
+ * Load all web, API, and modular routes into Route registry (for CLI introspection).
+ */
+function zenLoadAllRoutes(): void
+{
+    Route::reset();
+    if (file_exists(__DIR__ . '/routes/web.php')) {
+        require __DIR__ . '/routes/web.php';
+    }
+    if (file_exists(__DIR__ . '/routes/api.php')) {
+        require __DIR__ . '/routes/api.php';
+    }
+    ModuleLoader::loadRoutes();
+    PluginManager::loadRoutes();
+}
+
+/**
+ * Clean dynamic frontend switcher (pulse | inertia | hybrid | api).
+ * Removes all unused files & bloat from the previous UI mode, while keeping
+ * starter stubs built-in so you can switch back anytime!
+ */
+function zenSwitchFrontend(string $mode): void
+{
+    try {
+        $result = UiSwitcher::switch($mode, __DIR__);
+    } catch (\InvalidArgumentException $e) {
+        echo CliColor::red("Error: " . $e->getMessage() . "\n");
+        exit(1);
+    }
+
+    $freedKb = round($result['bytes_freed'] / 1024, 1);
+    echo CliColor::green("[OK] Active UI switched cleanly to: ") . CliColor::bold(strtoupper($result['mode'])) . "\n";
+    if (!empty($result['removed'])) {
+        echo CliColor::yellow("     Cleaned previous UI: ") . implode(', ', $result['removed']) . " ({$freedKb} KB freed)\n";
+    }
+    if (!empty($result['created'])) {
+        echo CliColor::dim("     Ready files: " . implode(', ', $result['created']) . "\n");
+    }
+    if (in_array($result['mode'], ['inertia', 'hybrid'], true)) {
+        echo CliColor::cyan("     Tip: Run `npm install && php zen dev` or `docker compose --profile frontend up`.\n");
+    } elseif ($result['mode'] === 'pulse') {
+        echo CliColor::cyan("     Tip: Ultra-light mode! Run `php zen serve` (no Node/React required).\n");
+    } elseif ($result['mode'] === 'api') {
+        echo CliColor::cyan("     Tip: Zero-UI REST API mode! Swagger UI live at `/docs` and `/docs/openapi.json`.\n");
+    }
+}
+
+if ($argc < 2) {
+    echo CliColor::banner("⚡ ZEN PHP FRAMEWORK (v11.0.0)", "Lightweight, Beginner-Friendly, AI-Agent-Native & Docker Ready");
+    echo "  " . CliColor::bold("Usage:") . " php zen " . CliColor::cyan("<command>") . " [options]\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🚀 QUICK START & DEVELOPMENT:\n"));
+    echo "    " . str_pad(CliColor::green("init"), 26) . " Interactive wizard (UI mode, DB driver, APP_KEY, migrate)\n";
+    echo "    " . str_pad(CliColor::green("dev"), 26) . " Start local PHP (:8000) & Vite HMR (:5173) concurrently\n";
+    echo "    " . str_pad(CliColor::green("serve"), 26) . " Start local PHP development server\n";
+    echo "    " . str_pad(CliColor::green("tinker"), 26) . " Interactive PHP REPL with Zen Models, Container & Helpers\n";
+    echo "    " . str_pad(CliColor::green("test"), 26) . " Run Pest PHP unit & feature test suite\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🎨 DYNAMIC FRONTEND (AUTO-CLEAN & ULTRA-LIGHT):\n"));
+    echo "    " . str_pad(CliColor::green("ui:switch <mode>"), 26) . " Switch & clean previous UI: pulse | inertia | hybrid | api\n";
+    echo "    " . str_pad(CliColor::green("preset:pulse|react|api"), 26) . " Aliases for ui:switch\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  ⚡ PRODUCTION COMPILER & DEAD-CODE ANALYZER:\n"));
+    echo "    " . str_pad(CliColor::green("compile [--analyze] [--prune]"), 26) . " Analyze unused imports/vars/resources & compile prod bundle\n";
+    echo "    " . str_pad(CliColor::green("compile:clear"), 26) . " Clear compiled core bundle, preload & minified views\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🤖 AI AGENT & DIAGNOSTICS:\n"));
+    echo "    " . str_pad(CliColor::green("ai:context [--save]"), 26) . " Export JSON map of routes, models, services, UI & modules\n";
+    echo "    " . str_pad(CliColor::green("doctor [--json]"), 26) . " Diagnose env, APP_KEY, DB, storage, and frontend setup\n";
+    echo "    " . str_pad(CliColor::green("route:list [--json]"), 26) . " List all registered routes, names, handlers & middleware\n";
+    echo "    " . str_pad(CliColor::green("api:export <format>"), 26) . " Export API contract: openapi | postman | types [--out=file]\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🐳 DOCKER WORKFLOW:\n"));
+    echo "    " . str_pad(CliColor::green("docker:up [profile]"), 26) . " Start Nginx + PHP 8.3 FPM (profiles: frontend, mysql, postgres, redis, full)\n";
+    echo "    " . str_pad(CliColor::green("docker:down"), 26) . " Stop all Docker services\n";
+    echo "    " . str_pad(CliColor::green("docker:build"), 26) . " Build multi-stage Docker images\n";
+    echo "    " . str_pad(CliColor::green("docker:shell"), 26) . " Open interactive shell inside PHP container\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🗄️ DATABASE & MIGRATIONS:\n"));
+    echo "    " . str_pad(CliColor::green("migrate"), 26) . " Run pending migrations (classic + modules)\n";
+    echo "    " . str_pad(CliColor::green("migrate:status [--json]"), 26) . " Display migration status\n";
+    echo "    " . str_pad(CliColor::green("migrate:rollback"), 26) . " Rollback last migration batch\n";
+    echo "    " . str_pad(CliColor::green("migrate:reset"), 26) . " Rollback all migrations\n";
+    echo "    " . str_pad(CliColor::green("migrate:fresh"), 26) . " Reset & re-run all migrations\n";
+    echo "    " . str_pad(CliColor::green("db:seed [Seeder]"), 26) . " Run database seeders\n\n";
+
+    echo CliColor::bold(CliColor::yellow("  🛠️ GENERATORS, PLUGINS & MODULAR MONOLITH:\n"));
+    echo "    " . str_pad(CliColor::green("make:crud <Name>"), 26) . " Full CRUD scaffold (Model+Migration+Repo+Service+API+Resource)\n";
+    echo "    " . str_pad(CliColor::green("make:module <Name>"), 26) . " Scaffold self-contained domain module (Microservices-ready)\n";
+    echo "    " . str_pad(CliColor::green("make:plugin <Name>"), 26) . " Scaffold extensible plugin (Auto-wired DI, routes, views, CLI)\n";
+    echo "    " . str_pad(CliColor::green("plugin:list [--json]"), 26) . " List all installed plugins & their status\n";
+    echo "    " . str_pad(CliColor::green("plugin:enable|disable <Name>"), 26) . " Enable or disable a plugin cleanly\n";
+    echo "    " . str_pad(CliColor::green("make:controller|api-controller|request|model|repository|service|resource"), 26) . "\n";
+    echo "    " . str_pad(CliColor::green("make:pulse|migration|seeder|factory|middleware|job|policy|mail|event|listener|test"), 26) . "\n\n";
+
+    $pluginCmds = PluginManager::commands();
+    if (!empty($pluginCmds)) {
+        echo CliColor::bold(CliColor::yellow("  🔌 PLUGIN COMMANDS:\n"));
+        foreach ($pluginCmds as $pCmd => $pMeta) {
+            echo "    " . str_pad(CliColor::green($pCmd), 26) . " {$pMeta['description']} " . CliColor::dim("[{$pMeta['plugin']}]") . "\n";
+        }
+        echo "\n";
+    }
+
+    echo CliColor::bold(CliColor::yellow("  ⚙ CACHE, STORAGE, QUEUE & MAINTENANCE:\n"));
+    echo "    " . str_pad(CliColor::green("key:generate"), 26) . " Generate secure 32-byte APP_KEY in .env\n";
+    echo "    " . str_pad(CliColor::green("storage:link"), 26) . " Optional Laravel-style link public/storage -> storage/app/public\n";
+    echo "    " . str_pad(CliColor::green("view:clear | cache:clear"), 26) . " Clear compiled Blade views or application cache\n";
+    echo "    " . str_pad(CliColor::green("optimize / optimize:clear"), 26) . " Cache or clear config, routes & autoloader\n";
+    echo "    " . str_pad(CliColor::green("queue:work|listen|failed|retry"), 26) . " Process, watch, inspect, or retry background queue jobs\n";
+    echo "    " . str_pad(CliColor::green("schedule:run"), 26) . " Run due scheduled cron tasks from routes/console.php\n\n";
+    exit(0);
+}
+
+$command = $argv[1];
+$flags = array_slice($argv, 2);
+$wantsJson = in_array('--json', $flags, true);
+
+switch ($command) {
+    case 'init':
+        echo CliColor::banner("⚡ ZEN PHP INTERACTIVE SETUP", "Configure UI Mode, Database, Security Key & Migrations");
+
+        if (!file_exists(__DIR__ . '/.env') && file_exists(__DIR__ . '/.env.example')) {
+            copy(__DIR__ . '/.env.example', __DIR__ . '/.env');
+            echo CliColor::green("[OK] Created .env from .env.example\n");
+        }
+
+        $nonInteractive = in_array('--yes', $flags, true) || in_array('-y', $flags, true);
+        $uiChoice = 'inertia';
+        $dbChoice = 'sqlite';
+
+        foreach ($flags as $f) {
+            if (str_starts_with($f, '--ui=')) {
+                $uiChoice = substr($f, 5);
+            } elseif (str_starts_with($f, '--db=')) {
+                $dbChoice = substr($f, 5);
+            }
+        }
+
+        if (!$nonInteractive && function_exists('fgets')) {
+            echo "\n" . CliColor::bold("1. Pilih mode Frontend (non-destruktif, bisa diubah kapan saja):\n");
+            echo "   [1] Inertia + React 18 (Modern SPA + Vite + TailwindCSS v4)\n";
+            echo "   [2] Zen Pulse Live     (Server-driven PHP reactive tanpa bundler JS)\n";
+            echo "   [3] Hybrid             (Pakai Zen Pulse & Inertia React bersamaan)\n";
+            echo "   [4] API Only           (Dedicated REST API + Auto Swagger UI di /docs)\n";
+            echo "   Pilihan [1-4] (default: 1): ";
+            $inUi = trim((string) fgets(STDIN));
+            $uiChoice = match ($inUi) {
+                '2', 'pulse'   => 'pulse',
+                '3', 'hybrid'  => 'hybrid',
+                '4', 'api'     => 'api',
+                default        => 'inertia',
+            };
+
+            echo "\n" . CliColor::bold("2. Pilih Database default:\n");
+            echo "   [1] SQLite     (Zero-config, langsung jalan! Rekomendasi pemula)\n";
+            echo "   [2] MySQL 8    (Laragon / Docker `--profile mysql`)\n";
+            echo "   [3] PostgreSQL (Enterprise / Docker `--profile postgres`)\n";
+            echo "   Pilihan [1-3] (default: 1): ";
+            $inDb = trim((string) fgets(STDIN));
+            $dbChoice = match ($inDb) {
+                '2', 'mysql'    => 'mysql',
+                '3', 'postgres', 'pgsql' => 'pgsql',
+                default         => 'sqlite',
+            };
+        }
+
+        echo "\n";
+        zenSwitchFrontend($uiChoice);
+        zenUpdateEnv('DB_CONNECTION', $dbChoice);
+        echo CliColor::green("[OK] Database driver set to: ") . CliColor::bold(strtoupper($dbChoice)) . "\n";
+
+        if (trim((string)(getenv('APP_KEY') ?: '')) === '') {
+            $key = 'base64:' . base64_encode(random_bytes(32));
+            zenUpdateEnv('APP_KEY', $key);
+            echo CliColor::green("[OK] Generated secure APP_KEY.\n");
+        }
+
+        if ($dbChoice === 'sqlite') {
+            try {
+                \Database\Database::resetConnection();
+                $runner = new MigrationRunner();
+                $ran = $runner->run();
+                echo CliColor::green("[OK] SQLite ready (" . count($ran) . " migration(s) applied).\n");
+            } catch (\Throwable $e) {
+                echo CliColor::yellow("[WARN] Migration skipped: " . $e->getMessage() . "\n");
+            }
+        }
+
+        echo CliColor::bold(CliColor::green("\n[SUCCESS] Zen PHP siap digunakan!\n"));
+        echo "  • Jalankan lokal : " . CliColor::cyan("php zen dev") . "\n";
+        echo "  • Jalankan Docker: " . CliColor::cyan("php zen docker:up") . "\n";
+        echo "  • Cek kesehatan  : " . CliColor::cyan("php zen doctor") . "\n\n";
+        break;
+
+    case 'ui:switch':
+        $mode = $argv[2] ?? '';
+        if ($mode === '') {
+            echo CliColor::red("Usage: php zen ui:switch <pulse|inertia|hybrid|api>\n");
+            exit(1);
+        }
+        zenSwitchFrontend($mode);
+        break;
+
+    case 'preset:react':
+    case 'preset:inertia':
+        zenSwitchFrontend('inertia');
+        break;
+
+    case 'preset:pulse':
+        zenSwitchFrontend('pulse');
+        break;
+
+    case 'preset:api':
+        zenSwitchFrontend('api');
+        break;
+
+    case 'preset:hybrid':
+        zenSwitchFrontend('hybrid');
+        break;
+
+    case 'ai:context':
+        zenLoadAllRoutes();
+        $context = AiContextGenerator::inspect(__DIR__);
+        $json = (string) json_encode($context, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+
+        if (in_array('--save', $flags, true)) {
+            $zenDir = __DIR__ . '/.zen';
+            if (!is_dir($zenDir)) {
+                mkdir($zenDir, 0775, true);
+            }
+            file_put_contents($zenDir . '/context.json', $json . "\n");
+            echo CliColor::green("[OK] AI context saved to .zen/context.json\n");
+        } else {
+            echo $json . "\n";
+        }
+        break;
+
+    case 'doctor':
+        $report = AiContextGenerator::doctor(__DIR__);
+        if ($wantsJson) {
+            echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            exit($report['healthy'] ? 0 : 1);
+        }
+
+        echo CliColor::banner("🩺 ZEN PHP DOCTOR", "Environment, Security & Runtime Diagnostics");
+        foreach ($report['checks'] as $check) {
+            $badge = match ($check['status']) {
+                'ok'      => CliColor::green('[OK]  '),
+                'warning' => CliColor::yellow('[WARN]'),
+                default   => CliColor::red('[FAIL]'),
+            };
+            echo "  {$badge} " . str_pad($check['name'], 20) . " {$check['detail']}\n";
+            if (!empty($check['fix'])) {
+                echo "         " . CliColor::dim("Fix: " . $check['fix']) . "\n";
+            }
+        }
+        echo "\n";
+        exit($report['healthy'] ? 0 : 1);
+
+    case 'route:list':
+        zenLoadAllRoutes();
+        $rows = [];
+        foreach (Route::all() as $r) {
+            $handler = is_array($r['callback'])
+                ? (is_object($r['callback'][0]) ? get_class($r['callback'][0]) : $r['callback'][0]) . '@' . $r['callback'][1]
+                : 'Closure';
+            $rows[] = [
+                'method'     => $r['method'],
+                'uri'        => $r['original_uri'],
+                'name'       => $r['name'] ?? '-',
+                'handler'    => $handler,
+                'middleware' => array_map(fn($m) => is_string($m) ? basename(str_replace('\\', '/', $m)) : 'Closure', $r['middleware']),
+            ];
+        }
+
+        if ($wantsJson) {
+            echo json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            break;
+        }
+
+        echo CliColor::cyan("\nRegistered Routes (" . count($rows) . "):\n");
+        echo str_repeat('─', 100) . "\n";
+        printf("%-8s %-26s %-22s %-34s %s\n", 'METHOD', 'URI', 'NAME', 'HANDLER', 'MIDDLEWARE');
+        echo str_repeat('─', 100) . "\n";
+        foreach ($rows as $row) {
+            printf(
+                "%-8s %-26s %-22s %-34s %s\n",
+                $row['method'],
+                $row['uri'],
+                $row['name'],
+                $row['handler'],
+                implode(', ', $row['middleware'])
+            );
+        }
+        echo str_repeat('─', 100) . "\n\n";
+        break;
+
+    case 'docker:up':
+        $profile = $argv[2] ?? '';
+        $profileFlag = $profile !== '' ? '--profile ' . escapeshellarg($profile) . ' ' : '';
+        echo CliColor::cyan("Starting Zen PHP Docker stack (Nginx + PHP 8.3 FPM)...\n");
+        passthru("docker compose {$profileFlag}up --build");
+        break;
+
+    case 'docker:down':
+        echo CliColor::yellow("Stopping Zen PHP Docker stack...\n");
+        passthru('docker compose --profile full down');
+        break;
+
+    case 'docker:build':
+        echo CliColor::cyan("Building Zen PHP multi-stage Docker images...\n");
+        passthru('docker compose build');
+        break;
+
+    case 'docker:shell':
+        echo CliColor::cyan("Opening shell in zen_app container...\n");
+        passthru('docker compose exec app sh');
+        break;
+
+    case 'dev':
+    case 'serve':
+        $host = '127.0.0.1';
+        $port = '8000';
+
+        foreach ($argv as $arg) {
+            if (str_starts_with($arg, '--host=')) {
+                $host = substr($arg, 7);
+            } elseif (str_starts_with($arg, '--port=')) {
+                $port = substr($arg, 7);
+            }
+        }
+
+        $publicDir = __DIR__ . '/public';
+        if (!is_dir($publicDir)) {
+            @mkdir($publicDir, 0755, true);
+        }
+
+        $hotFile = __DIR__ . '/hot';
+        $runVite = ($command === 'dev') && file_exists(__DIR__ . '/package.json') && is_dir(__DIR__ . '/node_modules');
+        if ($runVite) {
+            file_put_contents($hotFile, 'http://127.0.0.1:5173');
+        }
+
+        echo CliColor::banner("⚡ ZEN PHP DEVELOPMENT SERVER (v11.0.0)", "Mode: " . strtoupper(\App\Core\App::frontendMode()) . " | DB: " . strtoupper(\Database\Database::driver()));
+        echo CliColor::green("  [PHP Server]   ") . CliColor::bold("http://{$host}:{$port}") . CliColor::dim(" (Document Root: public/)\n");
+
+        $descriptors = [0 => STDIN, 1 => STDOUT, 2 => STDERR];
+        $processes = [];
+
+        $routerScript = $publicDir . '/router.php';
+        $phpCmd = file_exists($routerScript)
+            ? sprintf('php -S %s:%s -t %s %s', escapeshellarg($host), escapeshellarg($port), escapeshellarg($publicDir), escapeshellarg($routerScript))
+            : sprintf('php -S %s:%s -t %s', escapeshellarg($host), escapeshellarg($port), escapeshellarg($publicDir));
+        $phpProc = @proc_open($phpCmd, $descriptors, $pipesPhp);
+        if (is_resource($phpProc)) {
+            $processes[] = $phpProc;
+        }
+
+        // Auto-verify npm packages when running Inertia/Hybrid so Vite never crashes on missing @vitejs/plugin-react
+        if ($runVite && \App\Core\App::isInertiaEnabled() && !is_dir(__DIR__ . '/node_modules/@vitejs/plugin-react')) {
+            echo CliColor::yellow("  [Vite Server]  Installing missing React/Inertia npm packages...\n");
+            passthru('npm install --no-audit --no-fund');
+        }
+
+        if ($runVite) {
+            echo CliColor::cyan("  [Vite Server]  ") . CliColor::bold("http://127.0.0.1:5173") . CliColor::dim(" (Vite HMR + TailwindCSS v4)\n");
+            $isWin = strtoupper(substr(PHP_OS, 0, 3)) === 'WIN';
+            $npmCmd = $isWin ? 'cmd /c npm run dev' : 'npm run dev';
+            $npmProc = @proc_open($npmCmd, $descriptors, $pipesNpm);
+            if (is_resource($npmProc)) {
+                $processes[] = $npmProc;
+            }
+        } elseif ($command === 'dev' && file_exists(__DIR__ . '/package.json') && !is_dir(__DIR__ . '/node_modules')) {
+            echo CliColor::yellow("  [Vite Server]  'node_modules' not found. Run 'npm install' to enable Vite HMR.\n");
+        }
+
+        echo "\n" . CliColor::dim("Press Ctrl+C to stop development servers cleanly.\n\n");
+
+        $cleanup = function () use ($hotFile, &$processes) {
+            if (file_exists($hotFile)) {
+                @unlink($hotFile);
+            }
+            foreach ($processes as $proc) {
+                if (is_resource($proc)) {
+                    @proc_terminate($proc);
+                    @proc_close($proc);
+                }
+            }
+        };
+
+        register_shutdown_function($cleanup);
+
+        while (true) {
+            $allFinished = true;
+            foreach ($processes as $proc) {
+                if (is_resource($proc)) {
+                    $status = proc_get_status($proc);
+                    if ($status['running']) {
+                        $allFinished = false;
+                    }
+                }
+            }
+            if ($allFinished) {
+                break;
+            }
+            usleep(300000);
+        }
+
+        $cleanup();
+        break;
+
+    case 'setup':
+        echo CliColor::bold(CliColor::cyan("\n=== Zen Framework Setup ===\n"));
+        if (!file_exists(__DIR__ . '/.env') && file_exists(__DIR__ . '/.env.example')) {
+            copy(__DIR__ . '/.env.example', __DIR__ . '/.env');
+            echo CliColor::green("[OK] Created .env from .env.example\n");
+        }
+        $dirs = [
+            'app/controllers/Api', 'app/repositories', 'app/services', 'app/resources',
+            'app/middleware', 'app/pulse', 'app/views/pulse', 'app/Modules',
+            'config', 'database/seeders', 'public/uploads', 'storage/logs',
+            'storage/framework/cache', 'storage/framework/queue', 'tests/Unit', 'tests/Feature',
+        ];
+        foreach ($dirs as $rel) {
+            $dir = __DIR__ . '/' . $rel;
+            if (!is_dir($dir)) {
+                mkdir($dir, 0775, true);
+                echo CliColor::green("[OK] Ensured directory {$rel}\n");
+            }
+        }
+        echo CliColor::bold(CliColor::green("\n[SUCCESS] Zen Framework workspace ready! Run `php zen init` to configure.\n\n"));
+        break;
+
+    case 'key:generate':
+        $key = 'base64:' . base64_encode(random_bytes(32));
+        zenUpdateEnv('APP_KEY', $key);
+        Config::clearCache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Application key [{$key}] set successfully.\n"));
+        break;
+
+    case 'view:clear':
+        $cleared = \App\Core\ViewCompiler::clearCache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Cleared {$cleared} compiled view(s).\n"));
+        break;
+
+    case 'storage:link':
+        $target = __DIR__ . '/storage/app/public';
+        $link = __DIR__ . '/public/storage';
+        if (!is_dir($target)) {
+            mkdir($target, 0775, true);
+        }
+        if (file_exists($link) || is_link($link)) {
+            echo CliColor::yellow("[INFO] Link already exists at public/storage.\n");
+            break;
+        }
+        $isWin = strtoupper(substr(PHP_OS, 0, 3)) === 'WIN';
+        $ok = false;
+        if ($isWin) {
+            // Directory junction works on Windows WITHOUT requiring Administrator privileges!
+            $cmd = sprintf('cmd /c mklink /J %s %s', escapeshellarg(str_replace('/', '\\', $link)), escapeshellarg(str_replace('/', '\\', $target)));
+            exec($cmd, $out, $code);
+            $ok = ($code === 0);
+        } else {
+            $ok = @symlink($target, $link);
+        }
+        if ($ok) {
+            echo CliColor::bold(CliColor::green("[SUCCESS] Linked public/storage -> storage/app/public\n"));
+            echo CliColor::dim("          Note: Zen PHP's default 'public' disk already writes directly to public/uploads/ (no symlink needed!).\n");
+        } else {
+            echo CliColor::red("[ERROR] Failed to create storage link.\n");
+            exit(1);
+        }
+        break;
+
+    case 'clear':
+    case 'cache:clear':
+        Cache::flush();
+        if (function_exists('opcache_reset')) {
+            @opcache_reset();
+        }
+        echo CliColor::bold(CliColor::green("[SUCCESS] Application cache cleared successfully.\n"));
+        break;
+
+    case 'optimize':
+        echo CliColor::cyan("Optimizing Zen PHP Framework...\n");
+        passthru('composer dump-autoload -o');
+        Config::cache();
+        echo CliColor::green("[OK] Configuration cached (storage/framework/config.php).\n");
+        zenLoadAllRoutes();
+        Route::cache();
+        echo CliColor::green("[OK] Routes cached (storage/framework/routes.cache.php).\n");
+        echo CliColor::bold(CliColor::green("[SUCCESS] Zen Framework optimized!\n"));
+        break;
+
+    case 'api:export':
+        $positional = array_values(array_filter($flags, static fn($f) => !str_starts_with($f, '--')));
+        $format = strtolower((string) ($positional[0] ?? 'openapi'));
+        if (!in_array($format, ['openapi', 'postman', 'types', 'ts'], true)) {
+            echo CliColor::red("Error: Unsupported format '{$format}'. Use: openapi | postman | types\n");
+            exit(1);
+        }
+        zenLoadAllRoutes();
+        $outPath = null;
+        foreach ($flags as $f) {
+            if (str_starts_with($f, '--out=')) {
+                $outPath = substr($f, 6);
+            }
+        }
+
+        if ($format === 'types' || $format === 'ts') {
+            $output = \App\Core\OpenApiGenerator::exportTypeScript();
+            $defaultFile = 'api-types.ts';
+        } elseif ($format === 'postman') {
+            $output = (string) json_encode(\App\Core\OpenApiGenerator::exportPostman(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            $defaultFile = 'postman-collection.json';
+        } else {
+            $output = (string) json_encode(\App\Core\OpenApiGenerator::generate(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            $defaultFile = 'openapi.json';
+        }
+
+        if ($outPath !== null && $outPath !== '') {
+            $target = $outPath === 'auto' ? (__DIR__ . '/storage/framework/' . $defaultFile) : $outPath;
+            $dir = dirname($target);
+            if (!is_dir($dir)) {
+                mkdir($dir, 0775, true);
+            }
+            file_put_contents($target, $output);
+            echo CliColor::green("[OK] Exported {$format} contract to: ") . "{$target}\n";
+        } else {
+            echo $output;
+        }
+        break;
+
+    case 'compile':
+    case 'build:prod':
+        $analyzeOnly = in_array('--analyze', $flags, true);
+        $prune = in_array('--prune', $flags, true);
+        $noVite = in_array('--no-vite', $flags, true);
+
+        if ($analyzeOnly) {
+            $analysis = Compiler::analyze(__DIR__);
+            if ($wantsJson) {
+                echo json_encode($analysis, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+                break;
+            }
+            echo CliColor::banner("🔍 ZEN DEAD-CODE & RESOURCE ANALYZER", "Static Tokenizer Scan (Imports, Variables, Resources & Assets)");
+            echo "  Files scanned     : " . CliColor::bold((string)$analysis['files_scanned']) . "\n";
+            echo "  Unused imports    : " . CliColor::yellow((string)count($analysis['unused_imports'])) . "\n";
+            echo "  Unused variables  : " . CliColor::yellow((string)count($analysis['unused_variables'])) . "\n";
+            echo "  Orphan resources  : " . CliColor::yellow((string)count($analysis['unused_resources'])) . "\n";
+            echo "  Unused assets     : " . CliColor::yellow((string)count($analysis['unused_assets'])) . " (" . round($analysis['reclaimable_bytes'] / 1024, 1) . " KB reclaimable)\n\n";
+
+            foreach (array_slice($analysis['unused_imports'], 0, 15) as $u) {
+                echo "  " . CliColor::yellow('[IMPORT] ') . "{$u['file']}:{$u['line']} -> unused `{$u['import']}`\n";
+            }
+            foreach (array_slice($analysis['unused_variables'], 0, 15) as $v) {
+                echo "  " . CliColor::yellow('[VAR]    ') . "{$v['file']}:{$v['line']} -> unused `{$v['variable']}`\n";
+            }
+            foreach ($analysis['unused_resources'] as $r) {
+                echo "  " . CliColor::magenta('[ORPHAN] ') . "{$r['type']}: {$r['name']} ({$r['path']})\n";
+            }
+            foreach ($analysis['unused_assets'] as $a) {
+                echo "  " . CliColor::red('[ASSET]  ') . "{$a['path']} (" . round($a['bytes'] / 1024, 1) . " KB) — {$a['reason']}\n";
+            }
+            echo "\n  " . CliColor::cyan("Tip: Run `php zen compile --prune` to auto-strip unused imports/assets and build production bundle.\n\n");
+            break;
+        }
+
+        $res = Compiler::compile(__DIR__, ['prune' => $prune, 'no_vite' => $noVite]);
+        if ($wantsJson) {
+            echo json_encode($res, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            break;
+        }
+
+        echo CliColor::banner("⚡ ZEN PRODUCTION COMPILER", "Compiled Core Bundle, Views, Routes, Config & Dead-Code Report");
+        echo CliColor::green("  [OK] Core bundle   : ") . "{$res['core_files_count']} classes ({$res['core_original_kb']} KB → {$res['core_compiled_kb']} KB, -{$res['core_saved_pct']}%)\n";
+        echo CliColor::green("  [OK] OPcache preload:") . " storage/framework/preload.php\n";
+        echo CliColor::green("  [OK] Views minified: ") . "{$res['views_compiled']} view(s) (" . round($res['views_saved_bytes'] / 1024, 1) . " KB saved)\n";
+        echo CliColor::green("  [OK] Routes cached : ") . "{$res['routes_cached']} route(s) + frozen config\n";
+        if ($res['vite_built']) {
+            echo CliColor::green("  [OK] Vite bundle   : ") . "Tree-shaken & minified into public/build/\n";
+        }
+        if ($prune) {
+            echo CliColor::cyan("  [PRUNE] Removed    : ") . "{$res['pruned_imports']} unused import(s), " . round($res['pruned_bytes'] / 1024, 1) . " KB unused assets\n";
+        }
+        $a = $res['analysis'];
+        echo CliColor::dim("\n  Static Audit Summary: " . count($a['unused_imports']) . " unused import(s), " . count($a['unused_variables']) . " unused var(s), " . count($a['unused_resources']) . " orphan resource(s)\n");
+        echo CliColor::bold(CliColor::green("  [DONE] Production build compiled in {$res['elapsed_ms']} ms!\n\n"));
+        break;
+
+    case 'compile:clear':
+        Compiler::clean(__DIR__);
+        echo CliColor::bold(CliColor::green("[SUCCESS] Compiled production artifacts cleared.\n"));
+        break;
+
+    case 'optimize:clear':
+        Compiler::clean(__DIR__);
+        Cache::flush();
+        echo CliColor::bold(CliColor::green("[SUCCESS] All compiled bundles, config, route, and application caches cleared.\n"));
+        break;
+
+    case 'config:cache':
+        Config::cache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Configuration cached: storage/framework/config.php\n"));
+        break;
+
+    case 'config:clear':
+        Config::clearCache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Configuration cache cleared.\n"));
+        break;
+
+    case 'route:cache':
+        zenLoadAllRoutes();
+        Route::cache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Routes cached: storage/framework/routes.cache.php\n"));
+        break;
+
+    case 'route:clear':
+        Route::clearCache();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Route cache cleared.\n"));
+        break;
+
+    case 'test':
+        echo CliColor::cyan("Running Pest PHP Test Suite...\n\n");
+        $isWin = strtoupper(substr(PHP_OS, 0, 3)) === 'WIN';
+        $pestBat = __DIR__ . '/vendor/bin/pest.bat';
+        $pestPhpScript = __DIR__ . '/vendor/pestphp/pest/bin/pest';
+        $extraArgs = implode(' ', array_map('escapeshellarg', $flags));
+
+        if ($isWin && file_exists($pestBat)) {
+            passthru('cmd /c "' . $pestBat . '" ' . $extraArgs, $exitCode);
+        } elseif (file_exists($pestPhpScript)) {
+            passthru(PHP_BINARY . ' ' . escapeshellarg($pestPhpScript) . ' ' . $extraArgs, $exitCode);
+        } else {
+            passthru('vendor/bin/pest ' . $extraArgs, $exitCode);
+        }
+        exit($exitCode ?? 0);
+
+    case 'migrate':
+        echo CliColor::cyan("Running Migrations (" . \Database\Database::driver() . ")...\n");
+        $runner = new MigrationRunner();
+        $ran = $runner->run();
+        if (empty($ran)) {
+            echo CliColor::yellow("Nothing to migrate.\n");
+        } else {
+            foreach ($ran as $m) {
+                echo "Migrated: " . CliColor::green($m) . "\n";
+            }
+            echo CliColor::bold(CliColor::green("All pending migrations executed successfully!\n"));
+        }
+        break;
+
+    case 'migrate:rollback':
+        $runner = new MigrationRunner();
+        $rolledBack = $runner->rollback();
+        if (empty($rolledBack)) {
+            echo CliColor::yellow("Nothing to rollback.\n");
+        } else {
+            foreach ($rolledBack as $m) {
+                echo "Rolled back: " . CliColor::red($m) . "\n";
+            }
+        }
+        break;
+
+    case 'migrate:reset':
+        $runner = new MigrationRunner();
+        $rolledBack = $runner->reset();
+        echo empty($rolledBack) ? CliColor::yellow("Nothing to reset.\n") : CliColor::green("Reset " . count($rolledBack) . " migration(s).\n");
+        break;
+
+    case 'migrate:refresh':
+    case 'migrate:fresh':
+        $runner = new MigrationRunner();
+        $runner->reset();
+        $ran = $runner->run();
+        foreach ($ran as $m) {
+            echo "Migrated: " . CliColor::green($m) . "\n";
+        }
+        echo CliColor::bold(CliColor::green("Migrations refreshed successfully!\n"));
+        break;
+
+    case 'migrate:status':
+        $runner = new MigrationRunner();
+        $status = $runner->status();
+        if ($wantsJson) {
+            echo json_encode($status, JSON_PRETTY_PRINT) . "\n";
+            break;
+        }
+        echo CliColor::cyan("Migration Status:\n");
+        echo str_repeat('─', 72) . "\n";
+        foreach ($status as $item) {
+            echo sprintf("%-44s | %-10s | %-6s\n", $item['migration'], $item['ran'] ? CliColor::green('Ran') : CliColor::red('Pending'), $item['batch'] ?? '-');
+        }
+        echo str_repeat('─', 72) . "\n";
+        break;
+
+    case 'db:seed':
+        $seederClass = $argv[2] ?? 'DatabaseSeeder';
+        $fullClass = "Database\\Seeders\\" . str_replace('Database\\Seeders\\', '', $seederClass);
+        if (!class_exists($fullClass)) {
+            $file = __DIR__ . '/database/seeders/' . $seederClass . '.php';
+            if (file_exists($file)) {
+                require_once $file;
+            }
+        }
+        if (class_exists($fullClass)) {
+            (new $fullClass())->run();
+            echo CliColor::bold(CliColor::green("[SUCCESS] Database seeded with {$fullClass}!\n"));
+        } else {
+            echo CliColor::red("Error: Seeder class '{$fullClass}' not found.\n");
+            exit(1);
+        }
+        break;
+
+    case 'make:crud':
+        if (empty($argv[2])) {
+            die(CliColor::red("Usage: php zen make:crud Product\n"));
+        }
+        $name = ucfirst(preg_replace('/[^a-zA-Z0-9]/', '', $argv[2]));
+        $table = strtolower($name) . 's';
+        $timestamp = date('Y_m_d_His');
+
+        $filesToCreate = [
+            "app/models/{$name}.php" => "<?php\n\nnamespace App\\Models;\n\nuse App\\Core\\Model;\n\nclass {$name} extends Model\n{\n    protected \$table = '{$table}';\n    protected array \$fillable = ['name'];\n}\n",
+            "database/migrations/{$timestamp}_create_{$table}_table.php" => "<?php\n\nuse Database\\Schema;\nuse Database\\Blueprint;\n\nclass Create" . ucfirst($table) . "Table\n{\n    public function up(): void\n    {\n        Schema::create('{$table}', function (Blueprint \$table) {\n            \$table->id();\n            \$table->string('name');\n            \$table->timestamps();\n        });\n    }\n\n    public function down(): void\n    {\n        Schema::dropIfExists('{$table}');\n    }\n}\n",
+            "app/repositories/{$name}Repository.php" => "<?php\n\nnamespace App\\Repositories;\n\nuse App\\Models\\{$name};\n\nclass {$name}Repository extends BaseRepository\n{\n    protected function getModelClass(): string\n    {\n        return {$name}::class;\n    }\n}\n",
+            "app/services/{$name}Service.php" => "<?php\n\nnamespace App\\Services;\n\nuse App\\Repositories\\{$name}Repository;\n\nclass {$name}Service extends BaseService\n{\n    protected {$name}Repository \$repo;\n\n    public function __construct(?{$name}Repository \$repo = null)\n    {\n        \$this->repo = \$repo ?? new {$name}Repository();\n    }\n\n    public function all() { return \$this->repo->all(); }\n    public function find(\$id) { return \$this->repo->find(\$id); }\n    public function create(array \$data) { return \$this->success(\$this->repo->create(\$data), '{$name} created'); }\n    public function update(\$id, array \$data) { \$item = \$this->repo->update(\$id, \$data); return \$item ? \$this->success(\$item, '{$name} updated') : \$this->error('{$name} not found', null, 404); }\n    public function delete(\$id) { return \$this->repo->delete(\$id) ? \$this->success(null, '{$name} deleted') : \$this->error('{$name} not found', null, 404); }\n}\n",
+            "app/resources/{$name}Resource.php" => "<?php\n\nnamespace App\\Resources;\n\nuse App\\Core\\ApiResource;\n\nclass {$name}Resource extends ApiResource\n{\n    public function toArray(): array\n    {\n        return [\n            'id'   => (int) (\$this->resource->id ?? 0),\n            'name' => \$this->resource->name ?? '',\n        ];\n    }\n}\n",
+            "app/controllers/Api/{$name}ApiController.php" => "<?php\n\nnamespace App\\Controllers\\Api;\n\nuse App\\Core\\ApiResponse;\nuse App\\Core\\Controller;\nuse App\\Core\\Request;\nuse App\\Resources\\{$name}Resource;\nuse App\\Services\\{$name}Service;\n\nclass {$name}ApiController extends Controller\n{\n    use ApiResponse;\n\n    protected {$name}Service \$service;\n\n    public function __construct(?{$name}Service \$service = null)\n    {\n        \$this->service = \$service ?? new {$name}Service();\n    }\n\n    public function index() { return \$this->sendSuccess({$name}Resource::collection(\$this->service->all())); }\n    public function show(\$id) { \$item = \$this->service->find(\$id); return \$item ? \$this->sendSuccess({$name}Resource::make(\$item)) : \$this->sendNotFound(); }\n    public function store(Request \$request) { \$res = \$this->service->create(\$request->only(['name'])); return \$this->sendSuccess({$name}Resource::make(\$res['data']), \$res['message'], 201); }\n    public function update(Request \$request, \$id) { \$res = \$this->service->update(\$id, \$request->only(['name'])); return \$res['status'] ? \$this->sendSuccess({$name}Resource::make(\$res['data']), \$res['message']) : \$this->sendNotFound(); }\n    public function destroy(\$id) { \$res = \$this->service->delete(\$id); return \$res['status'] ? \$this->sendSuccess(null, \$res['message']) : \$this->sendNotFound(); }\n}\n",
+        ];
+
+        foreach ($filesToCreate as $relPath => $content) {
+            $full = __DIR__ . '/' . $relPath;
+            if (!is_dir(dirname($full))) {
+                mkdir(dirname($full), 0775, true);
+            }
+            if (file_exists($full)) {
+                echo CliColor::yellow("[SKIP] {$relPath} already exists.\n");
+            } else {
+                file_put_contents($full, $content);
+                echo CliColor::green("[OK] Created {$relPath}\n");
+            }
+        }
+        echo CliColor::cyan("\nAdd routes in routes/api.php for /api/v1/{$table} and run `php zen migrate`!\n");
+        break;
+
+    case 'make:plugin':
+        if (empty($argv[2])) {
+            die(CliColor::red("Usage: php zen make:plugin AuditLog\n"));
+        }
+        try {
+            $info = PluginManager::scaffold($argv[2]);
+            echo CliColor::bold(CliColor::green("[SUCCESS] Plugin '{$info['name']}' created at plugins/{$info['name']}/\n"));
+            echo CliColor::cyan("          • Auto-wired API endpoint : GET {$info['endpoint']}\n");
+            echo CliColor::cyan("          • Namespaced view         : view('{$info['slug']}::index')\n");
+            echo CliColor::cyan("          • Custom CLI command      : {$info['command']}\n");
+        } catch (\Throwable $e) {
+            echo CliColor::red("Error: " . $e->getMessage() . "\n");
+            exit(1);
+        }
+        break;
+
+    case 'plugin:list':
+        $plugins = PluginManager::all();
+        if ($wantsJson) {
+            echo json_encode(array_values($plugins), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            break;
+        }
+        if (empty($plugins)) {
+            echo CliColor::yellow("No plugins installed yet. Create one with: php zen make:plugin MyPlugin\n");
+            break;
+        }
+        echo CliColor::cyan("\nInstalled Plugins (" . count($plugins) . "):\n");
+        echo str_repeat('─', 88) . "\n";
+        printf("%-20s %-10s %-12s %s\n", 'NAME', 'VERSION', 'STATUS', 'DESCRIPTION');
+        echo str_repeat('─', 88) . "\n";
+        foreach ($plugins as $p) {
+            $status = !empty($p['enabled']) ? CliColor::green('Enabled') : CliColor::red('Disabled');
+            printf("%-20s %-10s %-21s %s\n", $p['name'], $p['version'], $status, $p['description']);
+        }
+        echo str_repeat('─', 88) . "\n\n";
+        break;
+
+    case 'plugin:enable':
+        if (empty($argv[2])) die(CliColor::red("Usage: php zen plugin:enable PluginName\n"));
+        if (PluginManager::setEnabled($argv[2], true)) {
+            echo CliColor::green("[OK] Plugin '{$argv[2]}' enabled.\n");
+        } else {
+            echo CliColor::red("Error: Plugin '{$argv[2]}' not found.\n");
+            exit(1);
+        }
+        break;
+
+    case 'plugin:disable':
+        if (empty($argv[2])) die(CliColor::red("Usage: php zen plugin:disable PluginName\n"));
+        if (PluginManager::setEnabled($argv[2], false)) {
+            echo CliColor::yellow("[OK] Plugin '{$argv[2]}' disabled.\n");
+        } else {
+            echo CliColor::red("Error: Plugin '{$argv[2]}' not found.\n");
+            exit(1);
+        }
+        break;
+
+    case 'make:module':
+        if (empty($argv[2])) {
+            die(CliColor::red("Usage: php zen make:module Orders\n"));
+        }
+        $name = ucfirst(preg_replace('/[^a-zA-Z0-9]/', '', $argv[2]));
+        $slug = strtolower($name);
+        $base = __DIR__ . "/app/Modules/{$name}";
+
+        foreach (['Controllers', 'Services', 'Repositories', 'Models', 'Database/Migrations'] as $sub) {
+            if (!is_dir("{$base}/{$sub}")) {
+                mkdir("{$base}/{$sub}", 0775, true);
+            }
+        }
+
+        file_put_contents("{$base}/module.json", json_encode([
+            'name'    => $name,
+            'version' => '1.0.0',
+            'enabled' => true,
+            'prefix'  => "/api/v1/{$slug}",
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+
+        file_put_contents("{$base}/Controllers/{$name}Controller.php", "<?php\n\nnamespace App\\Modules\\{$name}\\Controllers;\n\nuse App\\Core\\ApiResponse;\nuse App\\Core\\Controller;\n\nclass {$name}Controller extends Controller\n{\n    use ApiResponse;\n\n    public function index()\n    {\n        return \$this->sendSuccess(['module' => '{$name}', 'status' => 'active'], '{$name} module ready');\n    }\n}\n");
+
+        file_put_contents("{$base}/api.php", "<?php\n\nuse App\\Core\\Route;\nuse App\\Middleware\\CorsMiddleware;\nuse App\\Modules\\{$name}\\Controllers\\{$name}Controller;\n\nRoute::group(['prefix' => '/api/v1/{$slug}', 'middleware' => [CorsMiddleware::class]], function () {\n    Route::get('/', [{$name}Controller::class, 'index'])->name('modules.{$slug}.index');\n});\n");
+
+        echo CliColor::bold(CliColor::green("[SUCCESS] Microservices-ready module created at app/Modules/{$name}/\n"));
+        echo CliColor::cyan("          Endpoint auto-registered at: GET /api/v1/{$slug}\n");
+        break;
+
+    case 'make:controller':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:controller NameController\n"));
+        $name = ucfirst($argv[2]);
+        $file = __DIR__ . "/app/controllers/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Controller already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Controllers;\n\nuse App\\Core\\App;\nuse App\\Core\\Controller;\n\nclass {$name} extends Controller\n{\n    public function index()\n    {\n        // App::Layout('main', 'view_name', []);\n    }\n}\n");
+        echo CliColor::green("[OK] Created app/controllers/{$name}.php\n");
+        break;
+
+    case 'make:api-controller':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:api-controller ProductApiController\n"));
+        $rawPath = str_replace('\\', '/', $argv[2]);
+        $parts = explode('/', $rawPath);
+        $className = ucfirst(array_pop($parts));
+        $subDir = implode('/', $parts);
+        $targetDir = __DIR__ . '/app/controllers' . ($subDir ? '/' . $subDir : '');
+        if (!is_dir($targetDir)) mkdir($targetDir, 0775, true);
+        $file = "{$targetDir}/{$className}.php";
+        if (file_exists($file)) die(CliColor::red("Error: API Controller already exists!\n"));
+        $namespace = "App\\Controllers" . ($subDir ? "\\" . str_replace('/', "\\", $subDir) : "");
+        file_put_contents($file, "<?php\n\nnamespace {$namespace};\n\nuse App\\Core\\ApiResponse;\nuse App\\Core\\Controller;\n\nclass {$className} extends Controller\n{\n    use ApiResponse;\n\n    public function index()\n    {\n        return \$this->sendSuccess([], 'Data retrieved successfully');\n    }\n}\n");
+        echo CliColor::green("[OK] Created {$file}\n");
+        break;
+
+    case 'make:model':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:model Name\n"));
+        $name = ucfirst($argv[2]);
+        $file = __DIR__ . "/app/models/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Model already exists!\n"));
+        $table = strtolower($name) . 's';
+        file_put_contents($file, "<?php\n\nnamespace App\\Models;\n\nuse App\\Core\\Model;\n\nclass {$name} extends Model\n{\n    protected \$table = '{$table}';\n    protected array \$fillable = [];\n}\n");
+        echo CliColor::green("[OK] Created app/models/{$name}.php\n");
+        break;
+
+    case 'make:migration':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:migration create_items_table\n"));
+        $name = $argv[2];
+        $timestamp = date('Y_m_d_His');
+        $file = __DIR__ . "/database/migrations/{$timestamp}_{$name}.php";
+        $className = str_replace(' ', '', ucwords(str_replace('_', ' ', $name)));
+        $tableName = str_replace(['create_', '_table'], '', $name);
+        file_put_contents($file, "<?php\n\nuse Database\\Schema;\nuse Database\\Blueprint;\n\nclass {$className}\n{\n    public function up(): void\n    {\n        Schema::create('{$tableName}', function (Blueprint \$table) {\n            \$table->id();\n            \$table->timestamps();\n        });\n    }\n\n    public function down(): void\n    {\n        Schema::dropIfExists('{$tableName}');\n    }\n}\n");
+        echo CliColor::green("[OK] Created database/migrations/{$timestamp}_{$name}.php\n");
+        break;
+
+    case 'make:repository':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:repository User\n"));
+        $rawName = ucfirst($argv[2]);
+        $name = str_ends_with($rawName, 'Repository') ? $rawName : $rawName . 'Repository';
+        $modelName = str_replace('Repository', '', $name);
+        $file = __DIR__ . "/app/repositories/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Repository already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Repositories;\n\nuse App\\Models\\{$modelName};\n\nclass {$name} extends BaseRepository\n{\n    protected function getModelClass(): string\n    {\n        return {$modelName}::class;\n    }\n}\n");
+        echo CliColor::green("[OK] Created app/repositories/{$name}.php\n");
+        break;
+
+    case 'make:service':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:service User\n"));
+        $rawName = ucfirst($argv[2]);
+        $name = str_ends_with($rawName, 'Service') ? $rawName : $rawName . 'Service';
+        $file = __DIR__ . "/app/services/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Service already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Services;\n\nclass {$name} extends BaseService\n{\n    // Define business logic methods\n}\n");
+        echo CliColor::green("[OK] Created app/services/{$name}.php\n");
+        break;
+
+    case 'make:resource':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:resource ProductResource\n"));
+        $rawName = ucfirst($argv[2]);
+        $name = str_ends_with($rawName, 'Resource') ? $rawName : $rawName . 'Resource';
+        $file = __DIR__ . "/app/resources/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Resource already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Resources;\n\nuse App\\Core\\ApiResource;\n\nclass {$name} extends ApiResource\n{\n    public function toArray(): array\n    {\n        return ['id' => (int) (\$this->resource->id ?? 0)];\n    }\n}\n");
+        echo CliColor::green("[OK] Created app/resources/{$name}.php\n");
+        break;
+
+    case 'make:middleware':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:middleware CustomMiddleware\n"));
+        $rawName = ucfirst($argv[2]);
+        $name = str_ends_with($rawName, 'Middleware') ? $rawName : $rawName . 'Middleware';
+        $file = __DIR__ . "/app/middleware/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Middleware already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Middleware;\n\nuse App\\Core\\Request;\n\nclass {$name}\n{\n    public function handle(?Request \$request = null): void\n    {\n        // Middleware logic\n    }\n}\n");
+        echo CliColor::green("[OK] Created app/middleware/{$name}.php\n");
+        break;
+
+    case 'make:pulse':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:pulse Counter\n"));
+        $name = ucfirst($argv[2]);
+        $viewName = strtolower((string)preg_replace('/(?<!^)[A-Z]/', '_$0', $name));
+        $compFile = __DIR__ . "/app/pulse/{$name}.php";
+        $viewFile = __DIR__ . "/app/views/pulse/{$viewName}.php";
+        if (!is_dir(dirname($viewFile))) mkdir(dirname($viewFile), 0775, true);
+        if (file_exists($compFile)) die(CliColor::red("Error: Pulse component already exists!\n"));
+        file_put_contents($compFile, "<?php\n\nnamespace App\\Pulse;\n\nuse App\\Core\\App;\nuse App\\Core\\ZenPulseComponent;\n\nclass {$name} extends ZenPulseComponent\n{\n    public string \$title = '{$name} Component';\n\n    public function render(): string\n    {\n        ob_start();\n        App::View('pulse/{$viewName}', ['title' => \$this->title]);\n        return (string) ob_get_clean();\n    }\n}\n");
+        if (!file_exists($viewFile)) {
+            file_put_contents($viewFile, "<div class=\"p-4 bg-slate-900 text-white rounded-xl\">\n    <h2 class=\"text-lg font-bold\"><?= e(\$title) ?></h2>\n</div>\n");
+        }
+        echo CliColor::green("[OK] Created app/pulse/{$name}.php & app/views/pulse/{$viewName}.php\n");
+        break;
+
+    case 'make:seeder':
+    case 'make:factory':
+    case 'make:test':
+    case 'make:job':
+    case 'make:policy':
+    case 'make:mail':
+    case 'make:notification':
+    case 'make:event':
+    case 'make:listener':
+    case 'make:component':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen {$command} Name\n"));
+        $raw = ucfirst($argv[2]);
+        $map = [
+            'make:seeder'       => ['database/seeders', 'Database\\Seeders', 'Seeder', "use Database\\Seeder;\n\nclass %s extends Seeder\n{\n    public function run(): void {}\n}\n"],
+            'make:factory'      => ['database/factories', 'Database\\Factories', 'Factory', "use App\\Core\\Factory;\n\nclass %s extends Factory\n{\n    public function definition(): array { return []; }\n}\n"],
+            'make:test'         => ['tests/Unit', '', 'Test', "test('example test', function () {\n    expect(true)->toBeTrue();\n});\n"],
+            'make:job'          => ['app/jobs', 'App\\Jobs', 'Job', "use App\\Core\\Job;\n\nclass %s extends Job\n{\n    public function handle(): void {}\n}\n"],
+            'make:policy'       => ['app/policies', 'App\\Policies', 'Policy', "class %s\n{\n    public function view(\$user, \$model): bool { return true; }\n}\n"],
+            'make:mail'         => ['app/mail', 'App\\Mail', 'Mail', "use App\\Core\\Mailable;\n\nclass %s extends Mailable\n{\n    public function build(): static { return \$this->subject('Hello')->html('<h1>Hello</h1>'); }\n}\n"],
+            'make:notification' => ['app/notifications', 'App\\Notifications', 'Notification', "use App\\Core\\Notification;\n\nclass %s extends Notification\n{\n    public function via(mixed \$notifiable): array { return ['mail']; }\n}\n"],
+            'make:event'        => ['app/events', 'App\\Events', '', "class %s\n{\n    public function __construct(public mixed \$payload = null) {}\n}\n"],
+            'make:listener'     => ['app/listeners', 'App\\Listeners', 'Listener', "class %s\n{\n    public function handle(\$event, \$payload = null): void {}\n}\n"],
+            'make:component'    => ['app/components', 'App\\Components', '', "use App\\Core\\ViewComponent;\n\nclass %s extends ViewComponent\n{\n    public function render(): string { return '<div>' . e(\$this->data['title'] ?? '') . '</div>'; }\n}\n"],
+        ];
+        [$dirRel, $ns, $suffix, $tpl] = $map[$command];
+        $name = ($suffix !== '' && !str_ends_with($raw, $suffix)) ? $raw . $suffix : $raw;
+        $dir = __DIR__ . '/' . $dirRel;
+        if (!is_dir($dir)) mkdir($dir, 0775, true);
+        $file = "{$dir}/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: {$dirRel}/{$name}.php already exists!\n"));
+        $body = $ns !== '' ? "<?php\n\nnamespace {$ns};\n\n" . sprintf($tpl, $name) : "<?php\n\n" . $tpl;
+        file_put_contents($file, $body);
+        echo CliColor::green("[OK] Created {$dirRel}/{$name}.php\n");
+        break;
+
+    case 'make:request':
+        if (!isset($argv[2])) die(CliColor::red("Usage: php zen make:request StoreProductRequest\n"));
+        $rawName = ucfirst($argv[2]);
+        $name = str_ends_with($rawName, 'Request') ? $rawName : $rawName . 'Request';
+        $dir = __DIR__ . '/app/requests';
+        if (!is_dir($dir)) mkdir($dir, 0775, true);
+        $file = "{$dir}/{$name}.php";
+        if (file_exists($file)) die(CliColor::red("Error: Request already exists!\n"));
+        file_put_contents($file, "<?php\n\nnamespace App\\Requests;\n\nuse App\\Core\\FormRequest;\n\nclass {$name} extends FormRequest\n{\n    public function authorize(): bool\n    {\n        return true;\n    }\n\n    public function rules(): array\n    {\n        return [\n            // 'name' => 'required|string|min:3',\n        ];\n    }\n}\n");
+        echo CliColor::green("[OK] Created app/requests/{$name}.php\n");
+        break;
+
+    case 'tinker':
+        echo CliColor::banner("⚡ ZEN PHP TINKER (REPL)", "Type PHP expressions to evaluate. Type `exit` or `quit` to leave.");
+        while (true) {
+            echo CliColor::cyan("zen> ");
+            $line = fgets(STDIN);
+            if ($line === false) break;
+            $code = trim($line);
+            if ($code === '' ) continue;
+            if (in_array(strtolower($code), ['exit', 'quit', 'q'], true)) break;
+            try {
+                $stmt = str_ends_with($code, ';') ? $code : "return {$code};";
+                $result = eval($stmt);
+                if ($result !== null) {
+                    echo CliColor::green("=> ") . (is_scalar($result) ? var_export($result, true) : print_r($result, true)) . "\n";
+                }
+            } catch (\Throwable $e) {
+                echo CliColor::red("[" . get_class($e) . "] " . $e->getMessage() . "\n");
+            }
+        }
+        break;
+
+    case 'queue:work':
+        $queueName = 'default';
+        foreach ($flags as $f) {
+            if (str_starts_with($f, '--queue=')) $queueName = substr($f, 8);
+        }
+        $processed = \App\Core\Queue::workAll($queueName);
+        echo CliColor::bold(CliColor::green("[SUCCESS] Processed {$processed} queued job(s) on queue '{$queueName}'.\n"));
+        break;
+
+    case 'queue:listen':
+        $queueName = 'default';
+        $sleepSec = 1;
+        foreach ($flags as $f) {
+            if (str_starts_with($f, '--queue=')) $queueName = substr($f, 8);
+            if (str_starts_with($f, '--sleep=')) $sleepSec = max(1, (int)substr($f, 8));
+        }
+        echo CliColor::cyan("Listening on queue '{$queueName}' (sleep={$sleepSec}s). Press Ctrl+C to stop...\n");
+        while (true) {
+            $res = \App\Core\Queue::popAndWork($queueName);
+            if ($res !== null) {
+                echo "[" . date('H:i:s') . "] {$res['job']} => " . strtoupper($res['status']) . "\n";
+            } else {
+                sleep($sleepSec);
+            }
+        }
+        break;
+
+    case 'queue:failed':
+        $failed = \App\Core\Queue::getFailedJobs();
+        if ($wantsJson) {
+            echo json_encode($failed, JSON_PRETTY_PRINT) . "\n";
+            break;
+        }
+        if (empty($failed)) {
+            echo CliColor::green("No failed jobs!\n");
+            break;
+        }
+        foreach ($failed as $f) {
+            echo CliColor::red("[FAILED] ") . "{$f['id']} | {$f['class']} | {$f['failed_at']} | {$f['error']}\n";
+        }
+        break;
+
+    case 'queue:retry':
+        $targetId = $argv[2] ?? null;
+        if ($targetId === 'all') $targetId = null;
+        $retried = \App\Core\Queue::retryFailed($targetId);
+        echo CliColor::bold(CliColor::green("[SUCCESS] Re-queued {$retried} failed job(s).\n"));
+        break;
+
+    case 'schedule:run':
+        if (file_exists(__DIR__ . '/routes/console.php')) {
+            require_once __DIR__ . '/routes/console.php';
+        }
+        $executed = Scheduler::runDueTasks();
+        echo CliColor::bold(CliColor::green("[SUCCESS] Executed {$executed} due scheduled task(s).\n"));
+        break;
+
+    default:
+        // Check dynamically registered plugin CLI commands!
+        $pluginCommands = PluginManager::commands();
+        if (isset($pluginCommands[$command])) {
+            call_user_func($pluginCommands[$command]['handler'], $flags);
+            break;
+        }
+        echo CliColor::red("Error: Command '{$command}' is not defined. Run `php zen` for help.\n");
+        exit(1);
+}
