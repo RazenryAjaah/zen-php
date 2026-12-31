@@ -10,7 +10,7 @@
  * - 'api'     : Dedicated REST API mode with auto-generated Swagger UI at /docs
  */
 return [
-    'mode' => strtolower((string)(getenv('ZEN_FRONTEND') ?: 'inertia')),
+    'mode' => strtolower((string)(getenv('ZEN_FRONTEND') ?: 'pulse')),
 
     'default_layout' => [
         'pulse'   => 'main',

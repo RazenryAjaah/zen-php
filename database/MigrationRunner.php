@@ -6,6 +6,8 @@ class MigrationRunner
 {
     protected Database $db;
     protected array $migrationPaths = [];
+    /** @var array<string, object> */
+    protected static array $anonymousInstances = [];
 
     public function __construct(?string $path = null)
     {
@@ -109,16 +111,7 @@ class MigrationRunner
         $ran = [];
 
         foreach ($pending as $baseName => $file) {
-            $loaded = require_once $file;
-
-            // Support anonymous migration classes (`return new class { ... };`) OR named classes
-            $instance = is_object($loaded) ? $loaded : null;
-            if ($instance === null) {
-                $className = $this->resolveClassName($file, $baseName);
-                if (class_exists($className)) {
-                    $instance = new $className();
-                }
-            }
+            $instance = $this->resolveMigrationInstance($file, $baseName);
 
             if ($instance !== null && method_exists($instance, 'up')) {
                 $instance->up();
@@ -156,14 +149,7 @@ class MigrationRunner
             $file = $files[$baseName] ?? null;
 
             if ($file && is_file($file)) {
-                $loaded = require_once $file;
-                $instance = is_object($loaded) ? $loaded : null;
-                if ($instance === null) {
-                    $className = $this->resolveClassName($file, $baseName);
-                    if (class_exists($className)) {
-                        $instance = new $className();
-                    }
-                }
+                $instance = $this->resolveMigrationInstance($file, $baseName);
                 if ($instance !== null && method_exists($instance, 'down')) {
                     $instance->down();
                 }
@@ -216,6 +202,27 @@ class MigrationRunner
         }
 
         return $statusList;
+    }
+
+    protected function resolveMigrationInstance(string $file, string $baseName): ?object
+    {
+        $key = realpath($file) ?: $file;
+        if (isset(self::$anonymousInstances[$key])) {
+            return self::$anonymousInstances[$key];
+        }
+
+        $loaded = require_once $file;
+        if (is_object($loaded)) {
+            self::$anonymousInstances[$key] = $loaded;
+            return $loaded;
+        }
+
+        $className = $this->resolveClassName($file, $baseName);
+        if (class_exists($className)) {
+            return new $className();
+        }
+
+        return null;
     }
 
     /**

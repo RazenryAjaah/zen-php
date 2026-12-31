@@ -5,47 +5,13 @@ use App\Core\Container;
 use App\Core\PluginManager;
 use App\Core\Request;
 use App\Core\Route;
-
-// --- Fixture classes for recursive auto-wiring tests ---
-interface ZenTestPaymentGateway {
-    public function provider(): string;
-}
-
-class ZenTestMidtransGateway implements ZenTestPaymentGateway {
-    public function provider(): string { return 'midtrans'; }
-}
-
-class ZenTestRepo {
-    public function tag(): string { return 'repo-ok'; }
-}
-
-class ZenTestService {
-    public function __construct(
-        public ZenTestRepo $repo,
-        public ZenTestPaymentGateway $gateway
-    ) {}
-}
-
-class ZenTestController {
-    public function __construct(public ZenTestService $service) {}
-
-    public function show(Request $request, ZenTestRepo $repo, int $id): string {
-        return jsonResponse([
-            'id'       => $id,
-            'repo'     => $repo->tag(),
-            'gateway'  => $this->service->gateway->provider(),
-            'method'   => $request->method(),
-        ]);
-    }
-}
-
-class ZenCircularA {
-    public function __construct(public ZenCircularB $b) {}
-}
-
-class ZenCircularB {
-    public function __construct(public ZenCircularA $a) {}
-}
+use Tests\Fixtures\ZenCircularA;
+use Tests\Fixtures\ZenCircularB;
+use Tests\Fixtures\ZenTestController;
+use Tests\Fixtures\ZenTestMidtransGateway;
+use Tests\Fixtures\ZenTestPaymentGateway;
+use Tests\Fixtures\ZenTestRepo;
+use Tests\Fixtures\ZenTestService;
 
 test('IoC Container performs recursive constructor auto-wiring, interface binding, and singletons', function () {
     app()->bind(ZenTestPaymentGateway::class, ZenTestMidtransGateway::class);

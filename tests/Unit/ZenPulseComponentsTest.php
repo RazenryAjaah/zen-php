@@ -1,53 +1,11 @@
 <?php
 
 use App\Controllers\PulseController;
-use App\Core\Attributes\On;
 use App\Core\Request;
 use App\Core\ViewCompiler;
 use App\Core\ZenPulseComponent;
-
-class ZenTestEmitter extends ZenPulseComponent
-{
-    public int $count = 0;
-    public string $name = 'Zen Developer';
-
-    public function increment(int $step = 1): void
-    {
-        $this->count += $step;
-        $this->dispatch('counter-updated', ['count' => $this->count, 'name' => $this->name]);
-    }
-
-    public function updatedName(string $value): void
-    {
-        $this->dispatch('counter-updated', ['count' => $this->count, 'name' => $value]);
-    }
-
-    public function render(): string
-    {
-        return '<div><span>' . e($this->name) . '</span><b>' . $this->count . '</b></div>';
-    }
-}
-
-class ZenTestReceiver extends ZenPulseComponent
-{
-    public string $title = 'Sync';
-    public int $lastCount = 0;
-    public string $lastSender = 'Zen Developer';
-    public int $updates = 0;
-
-    #[On('counter-updated')]
-    public function syncFromCounter(array $payload = []): void
-    {
-        $this->lastCount = (int) ($payload['count'] ?? 0);
-        $this->lastSender = (string) ($payload['name'] ?? 'Guest');
-        $this->updates++;
-    }
-
-    public function render(): string
-    {
-        return '<div><h3>' . e($this->title) . '</h3><p>' . $this->lastCount . '</p><div>' . $this->slot . '</div></div>';
-    }
-}
+use Tests\Fixtures\ZenTestEmitter;
+use Tests\Fixtures\ZenTestReceiver;
 
 if (!class_exists('App\\Pulse\\ZenTestEmitter', false)) {
     class_alias(ZenTestEmitter::class, 'App\\Pulse\\ZenTestEmitter');

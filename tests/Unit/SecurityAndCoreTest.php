@@ -34,18 +34,7 @@ use App\Repositories\UserRepository;
 use Database\Database;
 use Database\MigrationRunner;
 use Database\Schema;
-
-class StarterUserResource extends ApiResource
-{
-    public function toArray(): array
-    {
-        return [
-            'id'    => $this->resource->id ?? null,
-            'name'  => $this->resource->name ?? null,
-            'email' => $this->resource->email ?? null,
-        ];
-    }
-}
+use Tests\Fixtures\StarterUserResource;
 
 test('ORM migrations, CRUD, scoped update/delete, mass assignment, and query chaining work safely', function () {
     $runner = new MigrationRunner();

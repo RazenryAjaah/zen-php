@@ -2,26 +2,19 @@
 
 use App\Core\App;
 use App\Core\Cookie;
-use App\Core\FormRequest;
 use App\Core\Http;
 use App\Core\HttpResponse;
-use App\Core\Job;
 use App\Core\Queue;
-use App\Core\Request;
 use App\Core\Route;
 use App\Core\TokenAuth;
 use App\Core\Validator;
-use App\Core\Model;
 use Database\Blueprint;
 use Database\Database;
 use Database\Schema;
-
-class StarterTestItem extends Model
-{
-    protected $table = 'test_items';
-    protected $fillable = ['name', 'price', 'description'];
-    protected $casts = ['price' => 'integer'];
-}
+use Tests\Fixtures\StarterTestItem;
+use Tests\Fixtures\StoreDemoProductRequest;
+use Tests\Fixtures\ZenFlakyTestJob;
+use Tests\Fixtures\ZenTimingOnionMiddleware;
 
 function createStarterTestItemsTable(): void
 {
@@ -31,53 +24,6 @@ function createStarterTestItemsTable(): void
         $t->integer('price');
         $t->string('description')->nullable();
     });
-}
-
-// --- Fixture FormRequest, Onion Middleware & Failing Job ---
-class StoreDemoProductRequest extends FormRequest
-{
-    public function authorize(): bool
-    {
-        return true;
-    }
-
-    public function rules(): array
-    {
-        return [
-            'name'     => 'required|string|min:3|max:50',
-            'price'    => 'required|integer|between:100,1000000',
-            'email'    => 'nullable|email',
-            'role'     => 'sometimes|in:admin,editor,user',
-            'password' => 'sometimes|min:6|confirmed',
-        ];
-    }
-}
-
-class ZenTimingOnionMiddleware
-{
-    public static array $trace = [];
-
-    public function handle(Request $request, callable $next): mixed
-    {
-        self::$trace[] = 'before';
-        $response = $next($request);
-        self::$trace[] = 'after';
-        if (is_string($response)) {
-            return $response . '|wrapped';
-        }
-        return $response;
-    }
-}
-
-class ZenFlakyTestJob extends Job
-{
-    public static int $runs = 0;
-
-    public function handle(): void
-    {
-        self::$runs++;
-        throw new \RuntimeException('Simulated failure #' . self::$runs);
-    }
 }
 
 test('Validator supports 25+ rules, nested wildcards, unique ignoreId, exists, and custom messages', function () {

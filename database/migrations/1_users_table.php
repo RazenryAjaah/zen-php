@@ -3,7 +3,7 @@
 use Database\Schema;
 use Database\Blueprint;
 
-class UsersTable
+return new class
 {
     public function up()
     {
@@ -20,4 +20,4 @@ class UsersTable
     {
         Schema::dropIfExists('users');
     }
-}
+};

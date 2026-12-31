@@ -47,7 +47,11 @@
             "App\\": "app/",
             "Database\\Seeders\\": "database/seeders/",
             "Database\\": "database/"
-        }
+        },
+        "exclude-from-classmap": [
+            "database/migrations/",
+            "app/Modules/*/Database/Migrations/"
+        ]
     },
     "autoload-dev": {
         "psr-4": {
